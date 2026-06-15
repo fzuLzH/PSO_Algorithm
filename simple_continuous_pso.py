@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Callable
 
 import matplotlib.pyplot as plt
+from matplotlib.animation import FuncAnimation, PillowWriter
 
 
 Objective = Callable[[float], float]
@@ -48,6 +49,7 @@ class PsoResult:
     best_x: float
     best_y: float
     history: list[float]
+    particle_history: list[list[float]]
 
 
 def configure_console_encoding() -> None:
@@ -71,6 +73,17 @@ def objective(x: float) -> float:
 
 def clamp(value: float, lower_bound: float, upper_bound: float) -> float:
     return max(lower_bound, min(upper_bound, value))
+
+
+def padded_range(values: list[float], ratio: float = 0.15) -> tuple[float, float]:
+    lower = min(values)
+    upper = max(values)
+    span = upper - lower
+    if span == 0:
+        padding = max(abs(lower) * 0.01, 1e-6)
+    else:
+        padding = span * ratio
+    return lower - padding, upper + padding
 
 
 def particle_swarm_optimize(
@@ -105,6 +118,7 @@ def particle_swarm_optimize(
 
     # 保存每一代的最优值，用于绘制 convergence curve（收敛曲线）。
     best_history: list[float] = []
+    particle_history: list[list[float]] = [positions[:]]
 
     for _ in range(config.iterations):
         for i in range(config.swarm_size):
@@ -139,8 +153,9 @@ def particle_swarm_optimize(
                 global_best_position = positions[i]
 
         best_history.append(global_best_value)
+        particle_history.append(positions[:])
 
-    return PsoResult(global_best_position, global_best_value, best_history)
+    return PsoResult(global_best_position, global_best_value, best_history, particle_history)
 
 
 def plot_result(
@@ -171,6 +186,7 @@ def plot_result(
 
     plt.subplot(1, 2, 2)
     plt.plot(result.history)
+    plt.ylim(*padded_range(result.history))
     plt.xlabel("iteration")
     plt.ylabel("best value")
     plt.title("PSO Convergence")
@@ -179,6 +195,94 @@ def plot_result(
     plt.tight_layout()
     plt.savefig(output_path, dpi=150)
     plt.close()
+    return output_path
+
+
+def animate_result(
+    result: PsoResult,
+    config: PsoConfig,
+    output_path: str | Path | None = None,
+    fps: int = 10,
+) -> Path:
+    """生成粒子移动过程 GIF，便于观察 PSO 搜索动态。"""
+
+    if output_path is None:
+        output_path = Path(__file__).with_name("pso_animation.gif")
+    output_path = Path(output_path)
+
+    xs = [
+        config.lower_bound + i * (config.upper_bound - config.lower_bound) / 600
+        for i in range(601)
+    ]
+    ys = [objective(x) for x in xs]
+    y_margin = (max(ys) - min(ys)) * 0.12
+    y_min = min(ys) - y_margin
+    y_max = max(ys) + y_margin
+
+    fig, (curve_ax, history_ax) = plt.subplots(1, 2, figsize=(11, 4.5))
+
+    curve_ax.plot(xs, ys, color="#2563eb", linewidth=2, label="objective")
+    particles = curve_ax.scatter([], [], s=45, color="#f97316", alpha=0.85, label="particles")
+    best_point = curve_ax.scatter([], [], s=90, color="#dc2626", marker="*", label="global best")
+    iteration_text = curve_ax.text(
+        0.02,
+        0.95,
+        "",
+        transform=curve_ax.transAxes,
+        va="top",
+        fontsize=10,
+    )
+    curve_ax.set_xlim(config.lower_bound, config.upper_bound)
+    curve_ax.set_ylim(y_min, y_max)
+    curve_ax.set_xlabel("x")
+    curve_ax.set_ylabel("f(x)")
+    curve_ax.set_title("Particle Movement")
+    curve_ax.grid(True, alpha=0.3)
+    curve_ax.legend(loc="lower right")
+
+    history_ax.set_xlim(0, max(1, config.iterations))
+    history_ax.set_ylim(*padded_range(result.history))
+    history_ax.set_xlabel("iteration")
+    history_ax.set_ylabel("best value")
+    history_ax.set_title("Convergence")
+    history_ax.grid(True, alpha=0.3)
+    (history_line,) = history_ax.plot([], [], color="#16a34a", linewidth=2)
+
+    def update(frame: int):
+        positions = result.particle_history[frame]
+        values = [objective(x) for x in positions]
+        particles.set_offsets(list(zip(positions, values)))
+
+        if frame == 0:
+            history_line.set_data([], [])
+            current_best_index = max(range(len(values)), key=lambda i: values[i])
+            current_best_x = positions[current_best_index]
+            current_best_y = values[current_best_index]
+        else:
+            history_line.set_data(range(1, frame + 1), result.history[:frame])
+            current_best_y = result.history[frame - 1]
+            best_candidates = [
+                x
+                for x in positions
+                if abs(objective(x) - current_best_y) < 1e-12
+            ]
+            current_best_x = best_candidates[0] if best_candidates else result.best_x
+
+        best_point.set_offsets([(current_best_x, current_best_y)])
+        iteration_text.set_text(f"iteration: {frame}/{config.iterations}")
+        return particles, best_point, history_line, iteration_text
+
+    animation = FuncAnimation(
+        fig,
+        update,
+        frames=len(result.particle_history),
+        interval=1000 / max(1, fps),
+        blit=True,
+        repeat=True,
+    )
+    fig.tight_layout()
+    animation.save(output_path, writer=PillowWriter(fps=fps))
+    plt.close(fig)
     return output_path
 
 
@@ -194,7 +298,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--social", type=float, default=1.5, help="社会学习因子")
     parser.add_argument("--max-velocity", type=float, default=None, help="最大速度")
     parser.add_argument("--output", type=Path, default=None, help="收敛图输出路径")
+    parser.add_argument("--animation-output", type=Path, default=None, help="动态图输出路径")
+    parser.add_argument("--fps", type=int, default=10, help="动态图帧率")
     parser.add_argument("--no-plot", action="store_true", help="不生成图片")
+    parser.add_argument("--no-animation", action="store_true", help="不生成动态图")
     return parser.parse_args()
 
 
@@ -222,6 +329,10 @@ def main() -> None:
     if not args.no_plot:
         output_path = plot_result(result, config, args.output)
         print(f"图片已保存到 {output_path}")
+
+    if not args.no_animation:
+        animation_path = animate_result(result, config, args.animation_output, args.fps)
+        print(f"动态图已保存到 {animation_path}")
 
 
 if __name__ == "__main__":
